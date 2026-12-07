@@ -53,10 +53,49 @@ while [ $# -gt 0 ]; do
 done
 case "$ROLE" in ai|server|screen) ;; *) echo "--role must be ai, server or screen" >&2; exit 2;; esac
 
+INSTALLER_VERSION=1.2
+STAGE=start LAST_ERR="" NODE_ID=""
 say() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
-warn() { printf '\033[1;33m[!] %s\033[0m\n' "$*"; }
+# A warning is also the "last error" the Devices screen shows for this node.
+warn() { printf '\033[1;33m[!] %s\033[0m\n' "$*"; LAST_ERR="$*"; report "$STAGE" -1 "" "$*"; }
 DIR="$HOME/.axzora-node"
 mkdir -p "$DIR/models" "$DIR/logs"
+
+# ---- live install status ------------------------------------------------------
+# Every stage, the download percentage (every 5 %) and errors are posted to
+# POST <registry>/nodes/status so the Devices screen (and Harry's assistant)
+# can follow the install without screenshots. Strictly best-effort: short
+# timeouts, every failure ignored, nothing is sent without a token, and the
+# token goes in a 0600 header file, not on curl's command line.
+jesc() { printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g' | cut -c1-280; }
+report() { # stage [progress -1..100] [detail] [error]
+  { [ -n "${TOKEN:-}" ] && [ -n "${NODE_ID:-}" ] && [ -s "$DIR/.auth" ]; } || return 0
+  local body reg
+  body=$(printf '{"id":"%s","name":"%s","role":"%s","stage":"%s","progress":%s,"detail":"%s","error":"%s","model":"%s","installerVersion":"%s"}' \
+    "$(jesc "$NODE_ID")" "$(jesc "${NAME:-}")" "$ROLE" "$(jesc "$1")" "${2:--1}" "$(jesc "${3:-}")" "$(jesc "${4:-}")" \
+    "$(jesc "$MODEL")" "$INSTALLER_VERSION" 2>/dev/null) || return 0
+  [ "${REPORT_FAILS:-0}" -lt 3 ] || return 0 # every registry unreachable 3 times running: stop trying
+  local ok=0
+  for reg in "${REGISTRIES[@]}"; do
+    curl -s -o /dev/null --connect-timeout 2 -m 4 -X POST -H 'Content-Type: application/json' -H "@$DIR/.auth" \
+      --data "$body" "$reg/nodes/status" </dev/null >/dev/null 2>&1 && ok=1
+  done
+  if [ "$ok" = 1 ]; then REPORT_FAILS=0; else REPORT_FAILS=$(( ${REPORT_FAILS:-0} + 1 )); fi
+  return 0
+}
+stage() { STAGE="$1"; report "$@"; }
+# Watches a download's .part file and reports every 5 % (run in the background).
+watch_download() { # file total-bytes name
+  local last=-1 now pct
+  case "$2" in ''|*[!0-9]*|0) return 0;; esac
+  while sleep 5; do
+    [ -f "$1" ] || continue
+    now=$(wc -c < "$1" 2>/dev/null | tr -d ' ') || continue
+    case "$now" in ''|*[!0-9]*) continue;; esac
+    pct=$(( now * 100 / $2 )); [ "$pct" -le 100 ] || pct=100
+    if [ "$last" -lt 0 ] || [ "$pct" -ge $((last + 5)) ]; then last=$((pct - pct % 5)); report download "$pct" "$3"; fi
+  done
+}
 IS_TERMUX=0; [ -n "${PREFIX:-}" ] && [[ "$PREFIX" == *com.termux* ]] && IS_TERMUX=1
 
 # ---- token -----------------------------------------------------------------
@@ -66,13 +105,27 @@ if [ -z "$TOKEN" ]; then
     [ -s "$f" ] && { TOKEN="$(head -n1 "$f" | tr -d '[:space:]')"; break; }
   done
 fi
-if [ -n "$TOKEN" ]; then (umask 077; printf '%s\n' "$TOKEN" > "$DIR/token"); else
+if [ -n "$TOKEN" ]; then (umask 077; printf '%s\n' "$TOKEN" > "$DIR/token"; printf 'Authorization: Bearer %s\n' "$TOKEN" > "$DIR/.auth"); else
   warn "No --token given: the agent runs but cannot join the cluster until you rerun with --token."
 fi
+
+if [ -z "$NAME" ]; then
+  NAME="$(getprop ro.product.model 2>/dev/null || true)"; [ -n "$NAME" ] || NAME="$(hostname)"
+fi
+ID_FILE="$DIR/id"
+[ -s "$ID_FILE" ] || { echo "node-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" > "$ID_FILE"; }
+NODE_ID="$(cat "$ID_FILE")"
+[ ${#REGISTRIES[@]} -gt 0 ] || REGISTRIES=("https://axzora-server-k39z.onrender.com")
+[ "$ROLE" = server ] && REGISTRIES+=("http://127.0.0.1:8800")
+
+# Any exit before "Done" is reported as failed, with the last error seen.
+trap 'rc=$?; [ "$rc" = 0 ] || report failed -1 "$STAGE" "${LAST_ERR:-installer stopped (exit $rc) during $STAGE}"' EXIT
+stage start -1 "installer $INSTALLER_VERSION, role $ROLE, model $MODEL"
 
 # ---- packages --------------------------------------------------------------
 if [ "$NO_PKG" = 0 ]; then
   if [ "$IS_TERMUX" = 1 ]; then
+    stage packages
     say "Installing packages (nodejs, curl, git, termux-api, iproute2)"
     yes | pkg update -y >/dev/null 2>&1 || true
     pkg install -y nodejs-lts curl git termux-api iproute2 procps </dev/null >/dev/null 2>&1 \
@@ -84,19 +137,12 @@ fi
 command -v termux-wake-lock >/dev/null && termux-wake-lock || true
 
 # ---- agent -----------------------------------------------------------------
+stage agent
 say "Installing the node agent"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo /nonexistent)"
 if [ -f "$SRC_DIR/agent.js" ] && [ -f "$SRC_DIR/install.sh" ]; then cp "$SRC_DIR/agent.js" "$DIR/agent.js"
 else curl -fsSL "$RAW/agent.js" -o "$DIR/agent.js.new" && mv "$DIR/agent.js.new" "$DIR/agent.js"; fi
 
-if [ -z "$NAME" ]; then
-  NAME="$(getprop ro.product.model 2>/dev/null || true)"; [ -n "$NAME" ] || NAME="$(hostname)"
-fi
-ID_FILE="$DIR/id"
-[ -s "$ID_FILE" ] || { echo "node-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')" > "$ID_FILE"; }
-NODE_ID="$(cat "$ID_FILE")"
-[ ${#REGISTRIES[@]} -gt 0 ] || REGISTRIES=("https://axzora-server-k39z.onrender.com")
-[ "$ROLE" = server ] && REGISTRIES+=("http://127.0.0.1:8800")
 
 # ---- role: ai ----------------------------------------------------------------
 # One llama-server per model (Qwen on LLAMA_PORT, MedGemma on LLAMA_PORT+1).
@@ -107,12 +153,29 @@ MEDGEMMA_REPO=ggml-org/medgemma-2-E4B-it-GGUF
 MEDGEMMA_FILE=medgemma-2-E4B-it-Q4_K_M.gguf
 MEDGEMMA_BYTES=5648984352
 MEDGEMMA_SHA256=dd1faa93f7ad4c163101340870d38a33d16d1006701290d96fc515fe5341da6f
-download() { # repo file
-  local dest="$DIR/models/$2"
+download() { # repo file [expected-bytes]
+  local dest="$DIR/models/$2" url="https://huggingface.co/$1/resolve/main/$2" total="${3:-}" wpid="" rc=0 have=0
   if [ ! -s "$dest" ] || [ -f "$dest.part" ]; then
     say "Downloading $2 (this is the big step; it resumes if interrupted)"
-    curl -fL -# -C - --retry 5 -o "$dest.part" "https://huggingface.co/$1/resolve/main/$2" && mv "$dest.part" "$dest" \
-      || { warn "download of $2 failed or was interrupted; rerun the same command to resume"; return 1; }
+    STAGE=download
+    if [ -z "$total" ]; then
+      total=$(curl -sIL --connect-timeout 5 -m 15 "$url" 2>/dev/null | tr -d '\r' \
+        | awk 'tolower($1)=="content-length:" {v=$2} END {print v}') || total=""
+    fi
+    [ -f "$dest.part" ] && have=$(wc -c < "$dest.part" | tr -d ' ')
+    case "$total" in ''|*[!0-9]*|0) report download -1 "$2";; *) report download $(( have * 100 / total )) "$2";; esac
+    watch_download "$dest.part" "$total" "$2" </dev/null & wpid=$!
+    curl -fL -# -C - --retry 5 -o "$dest.part" "$url" || rc=$?
+    kill "$wpid" 2>/dev/null || true; wait "$wpid" 2>/dev/null || true
+    if [ "$rc" = 0 ] && mv "$dest.part" "$dest"; then
+      report download 100 "$2"
+    else
+      local pct=""
+      case "$total" in ''|*[!0-9]*|0) ;; *) [ -f "$dest.part" ] && pct=" at $(( $(wc -c < "$dest.part" | tr -d ' ') * 100 / total ))%";; esac
+      local why="curl exit $rc"
+      case "$rc" in 6|7) why="no connection";; 18|56) why="connection dropped";; 28) why="timed out";; 23) why="disk full or not writable";; 22) why="server refused (HTTP error)";; esac
+      warn "download of $2 stopped$pct ($why); rerun the same command to resume"; return 1
+    fi
   fi
 }
 if [ "$ROLE" = ai ]; then
@@ -125,6 +188,7 @@ if [ "$ROLE" = ai ]; then
     *) echo "--model must be auto, 0.5b, 1.5b, medgemma or medgemma-only" >&2; exit 2;;
   esac
 
+  STAGE="model check"
   if [ "$WANT_MED" = 1 ]; then
     cat <<'TXT'
 
@@ -140,11 +204,13 @@ TXT
     if [ "$FORCE_MODEL" = 0 ] && [ "$RAM_MB" -lt 10000 ]; then
       echo "MedGemma 2 E4B needs about 9 GB of RAM once loaded and this device has ${RAM_MB} MB." >&2
       echo "Not installing it. Use a 12 GB+ phone, or run without --model medgemma (Qwen needs far less)." >&2
+      LAST_ERR="MedGemma needs >= 10 GB RAM; this device has ${RAM_MB} MB"
       echo "(--force-model overrides this check, at the risk of the device running out of memory.)" >&2
       exit 3
     fi
     if [ ! -s "$DIR/models/$MEDGEMMA_FILE" ] && [ "${FREE_MB:-0}" -lt 7000 ]; then
-      echo "Need about 7 GB of free storage for the MedGemma download; only ${FREE_MB} MB free." >&2; exit 3
+      echo "Need about 7 GB of free storage for the MedGemma download; only ${FREE_MB} MB free." >&2
+      LAST_ERR="need ~7 GB free storage for MedGemma; only ${FREE_MB} MB free"; exit 3
     fi
   fi
 
@@ -188,12 +254,13 @@ TXT
   fi
   if [ "$WANT_MED" = 1 ]; then
     MED_PATH="$DIR/models/$MEDGEMMA_FILE"
-    if download "$MEDGEMMA_REPO" "$MEDGEMMA_FILE"; then
+    if download "$MEDGEMMA_REPO" "$MEDGEMMA_FILE" "$MEDGEMMA_BYTES"; then
       GOT=$(wc -c < "$MED_PATH" | tr -d ' ')
       if [ "$GOT" != "$MEDGEMMA_BYTES" ]; then
         warn "$MEDGEMMA_FILE is $GOT bytes, expected $MEDGEMMA_BYTES; deleting it, rerun to download again"
         rm -f "$MED_PATH"
       elif command -v sha256sum >/dev/null; then
+        stage verify -1 "$MEDGEMMA_FILE"
         say "Checking the download (sha256)"
         if [ "$(sha256sum "$MED_PATH" | cut -d' ' -f1)" != "$MEDGEMMA_SHA256" ]; then
           warn "checksum mismatch; deleting $MEDGEMMA_FILE, rerun to download again"; rm -f "$MED_PATH"
@@ -224,6 +291,7 @@ if [ "$ROLE" = server ]; then
 fi
 
 # ---- config ------------------------------------------------------------------
+stage configure
 REG_JSON=$(printf '"%s",' "${REGISTRIES[@]}"); REG_JSON="[${REG_JSON%,}]"
 BACKENDS_JSON=""
 for i in "${!BE_FILE[@]}"; do
@@ -306,6 +374,7 @@ SH
 chmod +x "$BIN/axzora-node"
 
 if [ "$NO_START" = 0 ]; then
+  stage starting
   say "Starting"
   bash "$DIR/stop.sh" >/dev/null 2>&1 || true
   sleep 3 # let a big llama-server finish shutting down before it is started again
@@ -314,6 +383,7 @@ if [ "$NO_START" = 0 ]; then
   curl -s "http://127.0.0.1:$PORT/health" || warn "agent did not answer yet; check: axzora-node logs"
   echo
   if [ "$ROLE" = ai ] && [ "$WANT_MED" = 1 ] && [ -s "${MED_PATH:-/nonexistent}" ]; then
+    stage loading -1 "$MEDGEMMA_FILE"
     say "Loading MedGemma (can take a minute or two the first time)"
     OKMED=0
     for i in $(seq 1 90); do
@@ -328,6 +398,8 @@ if [ "$NO_START" = 0 ]; then
   fi
 fi
 
+MODELS_DONE=""; for f in "${BE_FILE[@]}"; do MODELS_DONE="$MODELS_DONE $(basename "$f" .gguf)"; done
+stage done 100 "${MODELS_DONE# }" "$( [ -n "$LAST_ERR" ] && printf 'finished with a warning: %s' "$LAST_ERR")"
 cat <<TXT
 
 $(printf '\033[1;32m')Done: "$NAME" is a Mr Happy $ROLE node (id $NODE_ID).$(printf '\033[0m')

@@ -37,6 +37,15 @@ Other options: `--name "Old Tab"`, `--model auto|0.5b|1.5b|medgemma|medgemma-onl
   `~/.termux/boot/axzora-node.sh` starts it after a reboot (needs Termux:Boot).
 - `axzora-node status | logs | restart | stop`.
 
+## Live install status
+The installer reports what it is doing to every registry
+(`POST /nodes/status`, same cluster token): the stage (start, packages, agent,
+download, verify, configure, starting, loading, done, failed), the model
+download percentage every 5 %, and any error. The Devices screen in AxzoraOS
+(18.56+) shows it per device, and `GET /nodes` returns it as `install`. It is
+best-effort: if no registry answers, the install carries on (it stops trying
+after three misses in a row), and nothing is sent without a token.
+
 ## Keep it always on
 
 1. Install the **Tailscale** app and sign in to the same tailnet as your main phone.
