@@ -134,7 +134,9 @@ means you accept the Health AI Developer Foundations Terms of Use:
 It is for research and general information only: not a medical device, not for
 diagnosis or treatment of patients (Clinical Use), and its answers can be wrong.
 TXT
-    FREE_MB=$(df -Pm "$DIR" | awk 'NR==2 {print $4}')
+    # Termux/toybox df has no -m: use -k (portable) and convert; unknown -> skip the check
+    FREE_KB=$( (df -Pk "$DIR" 2>/dev/null || df -k "$DIR" 2>/dev/null) | awk 'NR==2 {print $4}')
+    case "$FREE_KB" in ''|*[!0-9]*) FREE_MB=999999 ;; *) FREE_MB=$((FREE_KB / 1024)) ;; esac
     if [ "$FORCE_MODEL" = 0 ] && [ "$RAM_MB" -lt 10000 ]; then
       echo "MedGemma 2 E4B needs about 9 GB of RAM once loaded and this device has ${RAM_MB} MB." >&2
       echo "Not installing it. Use a 12 GB+ phone, or run without --model medgemma (Qwen needs far less)." >&2
