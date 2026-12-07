@@ -13,7 +13,14 @@
 #   --token-file F           read the token from a file instead
 #   --name N                 display name (default: device model)
 #   --registry URL           registry to report to (repeatable; default Render)
-#   --model auto|0.5b|1.5b   AI model size (auto picks by RAM)
+#   --model M                AI model (role ai). auto|0.5b|1.5b = Qwen2.5 by RAM, or
+#                            medgemma = Google MedGemma 2 E4B (health Q&A, 5.65 GB
+#                            download, needs >= 10 GB RAM; on a >= 12 GB device
+#                            Qwen 1.5B is kept beside it for everyday chat).
+#                            medgemma-only = MedGemma without Qwen.
+#                            Use of MedGemma is under the Health AI Developer
+#                            Foundations Terms of Use (printed by the installer).
+#   --force-model            skip the RAM check for medgemma (may crash the device)
 #   --port P                 agent port (default 8700)
 #   --llama-port P           llama-server port, loopback only (default 8780)
 #   --no-pkg                 skip pkg installs (testing off Termux)
@@ -25,7 +32,7 @@ set -euo pipefail
 main() {
 
 RAW="${AXZORA_NODE_RAW:-https://raw.githubusercontent.com/axzoraharry/axzora-node/main}"
-ROLE=screen TOKEN="" TOKEN_FILE="" NAME="" MODEL=auto PORT=8700 LLAMA_PORT=8780 NO_PKG=0 NO_START=0
+ROLE=screen TOKEN="" TOKEN_FILE="" NAME="" MODEL=auto PORT=8700 LLAMA_PORT=8780 NO_PKG=0 NO_START=0 FORCE_MODEL=0
 REGISTRIES=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -37,9 +44,10 @@ while [ $# -gt 0 ]; do
     --model) MODEL="$2"; shift 2;;
     --port) PORT="$2"; shift 2;;
     --llama-port) LLAMA_PORT="$2"; shift 2;;
+    --force-model) FORCE_MODEL=1; shift;;
     --no-pkg) NO_PKG=1; shift;;
     --no-start) NO_START=1; shift;;
-    -h|--help) sed -n 2,22p "$0" 2>/dev/null || true; exit 0;;
+    -h|--help) sed -n 2,28p "$0" 2>/dev/null || true; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
@@ -91,15 +99,69 @@ NODE_ID="$(cat "$ID_FILE")"
 [ "$ROLE" = server ] && REGISTRIES+=("http://127.0.0.1:8800")
 
 # ---- role: ai ----------------------------------------------------------------
-LLAMA_BIN="" MODEL_FILE="" MODEL_NAME=""
+# One llama-server per model (Qwen on LLAMA_PORT, MedGemma on LLAMA_PORT+1).
+# Parallel arrays, one entry per backend.
+BE_FILE=() BE_PORT=() BE_ALIAS=() BE_TAGS=() BE_CTX=() BE_FLAGS=()
+LLAMA_BIN="" MODEL_NAME="" MODEL_FILE=""
+MEDGEMMA_REPO=ggml-org/medgemma-2-E4B-it-GGUF
+MEDGEMMA_FILE=medgemma-2-E4B-it-Q4_K_M.gguf
+MEDGEMMA_BYTES=5648984352
+MEDGEMMA_SHA256=dd1faa93f7ad4c163101340870d38a33d16d1006701290d96fc515fe5341da6f
+download() { # repo file
+  local dest="$DIR/models/$2"
+  if [ ! -s "$dest" ] || [ -f "$dest.part" ]; then
+    say "Downloading $2 (this is the big step; it resumes if interrupted)"
+    curl -fL -# -C - --retry 5 -o "$dest.part" "https://huggingface.co/$1/resolve/main/$2" && mv "$dest.part" "$dest" \
+      || { warn "download of $2 failed or was interrupted; rerun the same command to resume"; return 1; }
+  fi
+}
 if [ "$ROLE" = ai ]; then
-  RAM_MB=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
-  if [ "$MODEL" = auto ]; then [ "$RAM_MB" -ge 3500 ] && MODEL=1.5b || MODEL=0.5b; fi
+  RAM_MB=${AXZORA_NODE_RAM_MB:-$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)}
+  WANT_MED=0 WANT_QWEN=1
   case "$MODEL" in
-    1.5b) MODEL_NAME=qwen2.5-1.5b-instruct-q4_k_m; REPO=Qwen/Qwen2.5-1.5B-Instruct-GGUF;;
-    *)    MODEL_NAME=qwen2.5-0.5b-instruct-q4_k_m; REPO=Qwen/Qwen2.5-0.5B-Instruct-GGUF; MODEL=0.5b;;
+    medgemma) WANT_MED=1; [ "$RAM_MB" -ge 12000 ] || WANT_QWEN=0;;
+    medgemma-only) WANT_MED=1; WANT_QWEN=0;;
+    auto|0.5b|1.5b) ;;
+    *) echo "--model must be auto, 0.5b, 1.5b, medgemma or medgemma-only" >&2; exit 2;;
   esac
-  say "AI role: ${RAM_MB} MB RAM -> Qwen2.5 ${MODEL} (Q4_K_M)"
+
+  if [ "$WANT_MED" = 1 ]; then
+    cat <<'TXT'
+
+MedGemma is a Google Health AI Developer Foundations (HAI-DEF) model. Using it
+means you accept the Health AI Developer Foundations Terms of Use:
+  https://developers.google.com/health-ai-developer-foundations/terms
+It is for research and general information only: not a medical device, not for
+diagnosis or treatment of patients (Clinical Use), and its answers can be wrong.
+TXT
+    FREE_MB=$(df -Pm "$DIR" | awk 'NR==2 {print $4}')
+    if [ "$FORCE_MODEL" = 0 ] && [ "$RAM_MB" -lt 10000 ]; then
+      echo "MedGemma 2 E4B needs about 9 GB of RAM once loaded and this device has ${RAM_MB} MB." >&2
+      echo "Not installing it. Use a 12 GB+ phone, or run without --model medgemma (Qwen needs far less)." >&2
+      echo "(--force-model overrides this check, at the risk of the device running out of memory.)" >&2
+      exit 3
+    fi
+    if [ ! -s "$DIR/models/$MEDGEMMA_FILE" ] && [ "${FREE_MB:-0}" -lt 7000 ]; then
+      echo "Need about 7 GB of free storage for the MedGemma download; only ${FREE_MB} MB free." >&2; exit 3
+    fi
+  fi
+
+  if [ "$WANT_QWEN" = 1 ]; then
+    if [ "$MODEL" = auto ] || [ "$MODEL" = medgemma ] || [ "$MODEL" = medgemma-only ]; then
+      [ "$RAM_MB" -ge 3500 ] && QMODEL=1.5b || QMODEL=0.5b
+    else QMODEL="$MODEL"; fi
+    case "$QMODEL" in
+      1.5b) MODEL_NAME=qwen2.5-1.5b-instruct-q4_k_m; QREPO=Qwen/Qwen2.5-1.5B-Instruct-GGUF;;
+      *)    MODEL_NAME=qwen2.5-0.5b-instruct-q4_k_m; QREPO=Qwen/Qwen2.5-0.5B-Instruct-GGUF; QMODEL=0.5b;;
+    esac
+    say "AI role: ${RAM_MB} MB RAM -> Qwen2.5 ${QMODEL} (Q4_K_M)"
+  fi
+  [ "$WANT_MED" = 1 ] && say "AI role: ${RAM_MB} MB RAM -> MedGemma 2 E4B (Q4_K_M, ~5.65 GB)"
+
+  if [ "$IS_TERMUX" = 1 ] && [ "$NO_PKG" = 0 ]; then
+    # MedGemma 2 is a Gemma 4 model: it needs a llama.cpp from April 2026 or later.
+    [ "$WANT_MED" = 1 ] && command -v llama-server >/dev/null && { pkg upgrade -y llama-cpp >/dev/null 2>&1 || true; }
+  fi
   if ! command -v llama-server >/dev/null; then
     if [ "$IS_TERMUX" = 1 ] && [ "$NO_PKG" = 0 ]; then
       pkg install -y llama-cpp >/dev/null 2>&1 || {
@@ -114,12 +176,39 @@ if [ "$ROLE" = ai ]; then
   fi
   LLAMA_BIN="$(command -v llama-server || true)"
   [ -n "$LLAMA_BIN" ] || warn "llama-server not found; the agent will report aiReady=false"
-  MODEL_FILE="$DIR/models/$MODEL_NAME.gguf"
-  if [ ! -s "$MODEL_FILE" ] || [ -f "$MODEL_FILE.part" ]; then
-    say "Downloading $MODEL_NAME.gguf (this is the big step; it resumes if interrupted)"
-    curl -fL -# -C - --retry 5 -o "$MODEL_FILE.part" "https://huggingface.co/$REPO/resolve/main/$MODEL_NAME.gguf" \
-      && mv "$MODEL_FILE.part" "$MODEL_FILE"
+
+  NEXT_PORT=$LLAMA_PORT
+  if [ "$WANT_QWEN" = 1 ]; then
+    MODEL_FILE="$DIR/models/$MODEL_NAME.gguf"
+    download "$QREPO" "$MODEL_NAME.gguf" || true
+    BE_FILE+=("$MODEL_FILE"); BE_PORT+=("$NEXT_PORT"); BE_ALIAS+=(""); BE_TAGS+=(""); BE_CTX+=(2048); BE_FLAGS+=("")
+    NEXT_PORT=$((NEXT_PORT + 1))
   fi
+  if [ "$WANT_MED" = 1 ]; then
+    MED_PATH="$DIR/models/$MEDGEMMA_FILE"
+    if download "$MEDGEMMA_REPO" "$MEDGEMMA_FILE"; then
+      GOT=$(wc -c < "$MED_PATH" | tr -d ' ')
+      if [ "$GOT" != "$MEDGEMMA_BYTES" ]; then
+        warn "$MEDGEMMA_FILE is $GOT bytes, expected $MEDGEMMA_BYTES; deleting it, rerun to download again"
+        rm -f "$MED_PATH"
+      elif command -v sha256sum >/dev/null; then
+        say "Checking the download (sha256)"
+        if [ "$(sha256sum "$MED_PATH" | cut -d' ' -f1)" != "$MEDGEMMA_SHA256" ]; then
+          warn "checksum mismatch; deleting $MEDGEMMA_FILE, rerun to download again"; rm -f "$MED_PATH"
+        fi
+      fi
+    fi
+    if [ -s "$MED_PATH" ]; then
+      # --reasoning off: without it MedGemma "thinks" for hundreds of tokens
+      # first, which is far too slow on a phone and can leave the answer empty.
+      BE_FILE+=("$MED_PATH"); BE_PORT+=("$NEXT_PORT"); BE_ALIAS+=("medgemma-2-e4b-it-q4_k_m"); BE_TAGS+=("health")
+      BE_CTX+=(4096); BE_FLAGS+=("--reasoning off")
+      printf 'HAI-DEF is provided under and subject to the Health AI Developer Foundations Terms of Use found at https://developers.google.com/health-ai-developer-foundations/terms\n' > "$DIR/models/NOTICE-medgemma.txt"
+    else
+      warn "MedGemma is not installed (download missing); the node will serve Qwen only"
+    fi
+  fi
+  [ "${#BE_FILE[@]}" -gt 0 ] || { [ "$NO_START" = 1 ] || warn "no AI model available; the agent will report aiReady=false"; }
 fi
 
 # ---- role: server ------------------------------------------------------------
@@ -134,6 +223,14 @@ fi
 
 # ---- config ------------------------------------------------------------------
 REG_JSON=$(printf '"%s",' "${REGISTRIES[@]}"); REG_JSON="[${REG_JSON%,}]"
+BACKENDS_JSON=""
+for i in "${!BE_FILE[@]}"; do
+  bn="$(basename "${BE_FILE[$i]}" .gguf | tr 'A-Z' 'a-z')"; [ -n "${BE_ALIAS[$i]}" ] && bn="${BE_ALIAS[$i]}"
+  tags=""; [ -n "${BE_TAGS[$i]}" ] && tags="\"${BE_TAGS[$i]}\""
+  BACKENDS_JSON="$BACKENDS_JSON{\"url\":\"http://127.0.0.1:${BE_PORT[$i]}\",\"model\":\"$bn\",\"tags\":[$tags]},"
+done
+BACKENDS_JSON="[${BACKENDS_JSON%,}]"
+[ -n "$MODEL_NAME" ] || { [ "${#BE_FILE[@]}" -gt 0 ] && MODEL_NAME="$(basename "${BE_FILE[0]}" .gguf)"; } || true
 (umask 077; cat > "$DIR/config.json" <<JSON
 {
   "id": "$NODE_ID",
@@ -142,12 +239,21 @@ REG_JSON=$(printf '"%s",' "${REGISTRIES[@]}"); REG_JSON="[${REG_JSON%,}]"
   "port": $PORT,
   "llamaUrl": "http://127.0.0.1:$LLAMA_PORT",
   "model": "$MODEL_NAME",
+  "backends": $BACKENDS_JSON,
   "registries": $REG_JSON
 }
 JSON
 )
 
 # ---- start / supervise scripts ---------------------------------------------------
+SUP_LLAMA=""
+if [ "$ROLE" = ai ] && [ -n "$LLAMA_BIN" ]; then
+  for i in "${!BE_FILE[@]}"; do
+    SUP_LLAMA="$SUP_LLAMA  [ -s \"${BE_FILE[$i]}\" ] && { pgrep -f \"llama-server.*--port ${BE_PORT[$i]}( |\$)\" >/dev/null || nohup \"$LLAMA_BIN\" -m \"${BE_FILE[$i]}\" -c ${BE_CTX[$i]} -np 1 \\
+      -t \$(( \$(nproc) > 4 ? 4 : \$(nproc) )) ${BE_FLAGS[$i]} ${BE_ALIAS[$i]:+--alias ${BE_ALIAS[$i]}} --host 127.0.0.1 --port ${BE_PORT[$i]} >> \"\$DIR/logs/llama-${BE_PORT[$i]}.log\" 2>&1 & }
+"
+  done
+fi
 cat > "$DIR/start.sh" <<SH
 #!/usr/bin/env bash
 # Starts (or keeps alive) everything this node runs. Safe to run repeatedly.
@@ -163,11 +269,7 @@ cat > "$DIR/supervise.sh" <<SH
 DIR="$DIR"
 while true; do
   pgrep -f "node \$DIR/agent.js" >/dev/null || nohup node "\$DIR/agent.js" >> "\$DIR/logs/agent.log" 2>&1 &
-  if [ "$ROLE" = ai ] && [ -n "$LLAMA_BIN" ] && [ -s "$MODEL_FILE" ]; then
-    pgrep -f "llama-server.*--port $LLAMA_PORT" >/dev/null || nohup "$LLAMA_BIN" -m "$MODEL_FILE" -c 2048 \\
-      -t \$(( \$(nproc) > 4 ? 4 : \$(nproc) )) --host 127.0.0.1 --port $LLAMA_PORT >> "\$DIR/logs/llama.log" 2>&1 &
-  fi
-  if [ "$ROLE" = server ] && [ -f "\$HOME/axzora-server/server.js" ]; then
+$SUP_LLAMA  if [ "$ROLE" = server ] && [ -f "\$HOME/axzora-server/server.js" ]; then
     pgrep -f "node server.js" >/dev/null || (cd "\$HOME/axzora-server" && PORT=8800 AXZORA_DATA_DIR="\$HOME/axzora-server-data" \\
       nohup node server.js >> "\$DIR/logs/axzora-server.log" 2>&1 &)
   fi
@@ -177,7 +279,8 @@ done
 SH
 cat > "$DIR/stop.sh" <<SH
 #!/usr/bin/env bash
-pkill -f "$DIR/supervise.sh"; pkill -f "node $DIR/agent.js"; pkill -f "llama-server.*--port $LLAMA_PORT"
+pkill -f "$DIR/supervise.sh"; pkill -f "node $DIR/agent.js"
+for p in $LLAMA_PORT $((LLAMA_PORT + 1)); do pkill -f "llama-server.*--port \$p( |\$)"; done
 echo "axzora-node stopped"
 SH
 chmod +x "$DIR"/*.sh
@@ -203,10 +306,24 @@ chmod +x "$BIN/axzora-node"
 if [ "$NO_START" = 0 ]; then
   say "Starting"
   bash "$DIR/stop.sh" >/dev/null 2>&1 || true
+  sleep 3 # let a big llama-server finish shutting down before it is started again
   bash "$DIR/start.sh"
   for i in $(seq 1 15); do curl -fs "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 1; done
   curl -s "http://127.0.0.1:$PORT/health" || warn "agent did not answer yet; check: axzora-node logs"
   echo
+  if [ "$ROLE" = ai ] && [ "$WANT_MED" = 1 ] && [ -s "${MED_PATH:-/nonexistent}" ]; then
+    say "Loading MedGemma (can take a minute or two the first time)"
+    OKMED=0
+    for i in $(seq 1 90); do
+      curl -s "http://127.0.0.1:$PORT/health" | grep -q 'medgemma' && { OKMED=1; break; }
+      grep -qs -i -E "unknown model architecture|unsupported" "$DIR"/logs/llama-*.log && break
+      sleep 2
+    done
+    if [ "$OKMED" = 1 ]; then echo "MedGemma is loaded and advertised to the cluster."
+    elif grep -qs -i -E "unknown model architecture|unsupported" "$DIR"/logs/llama-*.log; then
+      warn "this llama.cpp is too old for MedGemma 2 (a Gemma 4 model). Run: pkg upgrade llama-cpp   then: axzora-node restart"
+    else warn "MedGemma has not finished loading yet. Give it a minute, then check: axzora-node status   (or axzora-node logs)"; fi
+  fi
 fi
 
 cat <<TXT
