@@ -585,7 +585,7 @@ test('install.sh rejects invalid --port, --llama-port, --registry, AXZORA_NODE_R
   assert.match(rRaw.stderr, /AXZORA_NODE_RAW/);
 
   // Missing option arguments
-  for (const flag of ['--role', '--token', '--token-file', '--name', '--registry', '--model', '--host', '--port', '--llama-port']) {
+  for (const flag of ['--role', '--ref', '--token', '--token-file', '--name', '--registry', '--model', '--host', '--port', '--llama-port']) {
     const r = runInstall([flag]);
     assert.equal(r.status, 2, `expected exit 2 for missing arg to ${flag}`);
     assert.match(r.stderr, /requires a value/);
@@ -799,4 +799,329 @@ test('install.sh MedGemma readiness check requires ready===true in /health JSON'
   });
   assert.equal(ready.status, 0, 'ready:true MedGemma must pass readiness check');
 });
+
+function spawnAsync(cmd, args, opts = {}) {
+  const { spawn } = require('node:child_process');
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      env: { ...process.env, ...(opts.env || {}) },
+      cwd: opts.cwd || REPO_ROOT,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (c) => {
+      stdout += c.toString('utf8');
+    });
+    child.stderr.on('data', (c) => {
+      stderr += c.toString('utf8');
+    });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ status: code, stdout, stderr }));
+    if (opts.input !== undefined) child.stdin.write(opts.input);
+    child.stdin.end();
+  });
+}
+
+test('MedGemma tampered $MED_PATH + $MED_PATH.part with failed download deletes tampered file and does not register MedGemma', () => {
+  const tmpHome = makeTempDir('axzora-med-bypass-');
+  const fakeBin = makeTempDir('axzora-fakebin-');
+  try {
+    // Fake curl that always fails (simulates offline/dropped download without hitting network)
+    const fakeCurl = path.join(fakeBin, 'curl');
+    fs.writeFileSync(fakeCurl, '#!/usr/bin/env bash\nexit 7\n', { mode: 0o755 });
+
+    const dir = path.join(tmpHome, '.axzora-node');
+    const modelsDir = path.join(dir, 'models');
+    fs.mkdirSync(modelsDir, { recursive: true });
+
+    const medPath = path.join(modelsDir, 'medgemma-2-E4B-it-Q4_K_M.gguf');
+    const partPath = `${medPath}.part`;
+    fs.writeFileSync(medPath, 'tampered-evil-gguf-payload');
+    fs.writeFileSync(partPath, 'partial-bytes');
+
+    const r = runInstall(
+      ['--role', 'ai', '--model', 'medgemma-only', '--force-model', '--no-pkg', '--no-start'],
+      {
+        env: {
+          HOME: tmpHome,
+          PREFIX: '',
+          PATH: `${fakeBin}:${process.env.PATH}`,
+        },
+      }
+    );
+    assert.equal(r.status, 0, `install.sh failed:\nstdout: ${r.stdout}\nstderr: ${r.stderr}`);
+
+    // Tampered file MUST be deleted
+    assert.equal(fs.existsSync(medPath), false, 'tampered MedGemma file must be deleted');
+    // NOTICE-medgemma.txt MUST NOT be created
+    assert.equal(
+      fs.existsSync(path.join(modelsDir, 'NOTICE-medgemma.txt')),
+      false,
+      'NOTICE-medgemma.txt must not be created for unverified model'
+    );
+    // config.json MUST NOT register MedGemma
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+    assert.deepEqual(cfg.backends, [], 'unverified MedGemma must not be registered in config.json');
+
+    // Post-install hint references "host" in config.json, not AXZORA_NODE_HOST
+    assert.match(r.stdout, /"host" in ~\/\.axzora-node\/config\.json/);
+    assert.doesNotMatch(r.stdout, /AXZORA_NODE_HOST in ~\/\.axzora-node\/config\.json/);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(fakeBin, { recursive: true, force: true });
+  }
+});
+
+test('install.sh --ref validates refs, pins agent.js URL, and respects explicit AXZORA_NODE_RAW', () => {
+  for (const badRef of ['', '../evil', 'a..b', 'bad ref', 'v1;id', '/leading', 'trailing/', 'a//b']) {
+    const r = runInstall(['--ref', badRef, '--no-pkg', '--no-start']);
+    assert.equal(r.status, 2, `expected exit 2 for invalid --ref "${badRef}", got ${r.status}`);
+    assert.match(r.stderr, /--ref/);
+  }
+
+  const tmpWork = makeTempDir('axzora-ref-work-');
+  const tmpHome = makeTempDir('axzora-ref-home-');
+  const fakeBin = makeTempDir('axzora-ref-bin-');
+  const urlLog = path.join(tmpWork, 'curl-urls.log');
+  try {
+    // Fake curl records all args and exits 22 so we verify exact pinned URL without network
+    fs.writeFileSync(
+      path.join(fakeBin, 'curl'),
+      `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(urlLog)}\nexit 22\n`,
+      { mode: 0o755 }
+    );
+
+    const scriptContent = fs.readFileSync(INSTALL_SH, 'utf8');
+    const rPinned = spawnSync('bash', ['-s', '--', '--ref', 'v1.2.3-rc.1', '--role', 'screen', '--no-pkg', '--no-start'], {
+      encoding: 'utf8',
+      cwd: tmpWork,
+      input: scriptContent,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        PREFIX: '',
+        PATH: `${fakeBin}:${process.env.PATH}`,
+      },
+    });
+    assert.notEqual(rPinned.status, 0);
+    const logged1 = fs.readFileSync(urlLog, 'utf8');
+    assert.match(
+      logged1,
+      /https:\/\/raw\.githubusercontent\.com\/axzoraharry\/axzora-node\/v1\.2\.3-rc\.1\/agent\.js/
+    );
+    assert.doesNotMatch(logged1, /\/main\/agent\.js/);
+
+    // Explicit AXZORA_NODE_RAW takes precedence over --ref
+    fs.writeFileSync(urlLog, '');
+    const rOverride = spawnSync('bash', ['-s', '--', '--ref', 'v1.2.3-rc.1', '--role', 'screen', '--no-pkg', '--no-start'], {
+      encoding: 'utf8',
+      cwd: tmpWork,
+      input: scriptContent,
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        PREFIX: '',
+        AXZORA_NODE_RAW: 'https://mirror.example.com/custom-ref',
+        PATH: `${fakeBin}:${process.env.PATH}`,
+      },
+    });
+    assert.notEqual(rOverride.status, 0);
+    const logged2 = fs.readFileSync(urlLog, 'utf8');
+    assert.match(logged2, /https:\/\/mirror\.example\.com\/custom-ref\/agent\.js/);
+  } finally {
+    fs.rmSync(tmpWork, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(fakeBin, { recursive: true, force: true });
+  }
+});
+
+test('Token with quotes and backslashes works in axzora-node status and curl_health without truncation or header injection, and status preserves curl exit code', async () => {
+  const nastyToken = 'tok"quote\\back\\n\\"X-Injected:1';
+  const received = [];
+  const srv = await startMockServer((req, res) => {
+    received.push({ url: req.url, auth: req.headers.authorization, injected: req.headers['x-injected'] });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  const tmpHome = makeTempDir('axzora-tok-esc-');
+  const tokFile = path.join(tmpHome, 'node_token');
+  fs.writeFileSync(tokFile, `${nastyToken}\n`, { mode: 0o600 });
+
+  try {
+    const installRes = runInstall(
+      ['--role', 'screen', '--token-file', tokFile, '--port', String(srv.port), '--no-pkg', '--no-start'],
+      { env: { HOME: tmpHome, PREFIX: '' } }
+    );
+    assert.equal(installRes.status, 0, `install.sh failed:\n${installRes.stderr}`);
+
+    const cliPath = path.join(tmpHome, '.local', 'bin', 'axzora-node');
+    const st = await spawnAsync(cliPath, ['status'], { env: { HOME: tmpHome, PREFIX: '' } });
+    assert.equal(st.status, 0, `axzora-node status failed: ${st.stderr}`);
+    assert.equal(JSON.parse(st.stdout.trim()).ok, true);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].url, '/health');
+    assert.equal(received[0].auth, `Bearer ${nastyToken}`);
+    assert.equal(received[0].injected, undefined);
+
+    // Also test curl_health() extracted directly from install.sh
+    const script = fs.readFileSync(INSTALL_SH, 'utf8');
+    const m = script.match(/curl_health\(\)\s*\{[\s\S]*?\n\}/);
+    assert.ok(m, 'curl_health() definition must exist in install.sh');
+    const ch = await spawnAsync(
+      'bash',
+      ['-c', `${m[0]}; TOKEN="$1"; curl_health "$2"`, '--', nastyToken, `${srv.url}/health`],
+      {}
+    );
+    assert.equal(ch.status, 0, `curl_health failed: ${ch.stderr}`);
+    assert.equal(JSON.parse(ch.stdout.trim()).ok, true);
+    assert.equal(received.length, 2);
+    assert.equal(received[1].auth, `Bearer ${nastyToken}`);
+    assert.equal(received[1].injected, undefined);
+
+    // Close server -> axzora-node status MUST preserve curl's non-zero exit code
+    await srv.close();
+    const stDown = await spawnAsync(cliPath, ['status'], { env: { HOME: tmpHome, PREFIX: '' } });
+    assert.notEqual(stDown.status, 0, 'axzora-node status must preserve non-zero curl exit code');
+  } finally {
+    await srv.close().catch(() => {});
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('--host ::1 produces bracketed http://[::1]:<port>/health in generated axzora-node CLI', async () => {
+  const tmpHome = makeTempDir('axzora-ipv6-');
+  const fakeBin = makeTempDir('axzora-ipv6-bin-');
+  const tokFile = path.join(tmpHome, 'node_token');
+  fs.writeFileSync(tokFile, 'ipv6-token\n', { mode: 0o600 });
+
+  // Live IPv6 ::1 server
+  const ipv6Srv = await new Promise((resolve) => {
+    const s = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, auth: req.headers.authorization || null }));
+    });
+    s.listen(0, '::1', () => {
+      const { port } = s.address();
+      resolve({
+        port,
+        close: () =>
+          new Promise((r) => {
+            if (typeof s.closeAllConnections === 'function') s.closeAllConnections();
+            s.close(() => r());
+          }),
+      });
+    });
+  });
+
+  try {
+    const r = runInstall(
+      ['--role', 'screen', '--host', '::1', '--port', String(ipv6Srv.port), '--token-file', tokFile, '--no-pkg', '--no-start'],
+      { env: { HOME: tmpHome, PREFIX: '' } }
+    );
+    assert.equal(r.status, 0, `install.sh failed:\n${r.stderr}`);
+
+    const cliPath = path.join(tmpHome, '.local', 'bin', 'axzora-node');
+    execFileSync('bash', ['-n', cliPath]);
+    const cliText = fs.readFileSync(cliPath, 'utf8');
+    assert.match(cliText, /HEALTH_URL_HOST='\[::1\]'/);
+
+    // Verify exact URL argument passed to curl using a stubbed curl
+    const argLog = path.join(tmpHome, 'curl-args.txt');
+    fs.writeFileSync(
+      path.join(fakeBin, 'curl'),
+      `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > ${JSON.stringify(argLog)}\nprintf '{"stub":true}'\n`,
+      { mode: 0o755 }
+    );
+    const stubRun = await spawnAsync(cliPath, ['status'], {
+      env: { HOME: tmpHome, PREFIX: '', PATH: `${fakeBin}:${process.env.PATH}` },
+    });
+    assert.equal(stubRun.status, 0);
+    const args = fs.readFileSync(argLog, 'utf8').trim().split('\n');
+    assert.ok(
+      args.includes(`http://[::1]:${ipv6Srv.port}/health`),
+      `expected http://[::1]:${ipv6Srv.port}/health in curl args, got: ${JSON.stringify(args)}`
+    );
+
+    // Verify live curl against ::1 succeeds end-to-end
+    const liveRun = await spawnAsync(cliPath, ['status'], { env: { HOME: tmpHome, PREFIX: '' } });
+    assert.equal(liveRun.status, 0, `live ::1 status failed: ${liveRun.stderr}`);
+    const payload = JSON.parse(liveRun.stdout.trim());
+    assert.equal(payload.ok, true);
+    assert.equal(payload.auth, 'Bearer ipv6-token');
+  } finally {
+    await ipv6Srv.close().catch(() => {});
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(fakeBin, { recursive: true, force: true });
+  }
+});
+
+test('early client disconnect during checkAi() does not dispatch upstream /v1/chat/completions', async () => {
+  let chatCalls = 0;
+  const mockBe = await startMockServer((req, res) => {
+    if (req.url === '/v1/models') {
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'qwen2.5-1.5b' }] }));
+      }, 100);
+      return;
+    }
+    if (req.url === '/v1/chat/completions') {
+      chatCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'should-not-happen' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const token = 'tok-early-close';
+  const agent = createAgent(
+    {
+      id: 'node-early',
+      name: 'Early',
+      role: 'ai',
+      host: '127.0.0.1',
+      port: 0,
+      llamaUrl: mockBe.url,
+      model: 'qwen2.5-1.5b',
+      backends: [{ url: mockBe.url, model: 'qwen2.5-1.5b', tags: [] }],
+      registries: [],
+      advertise: '127.0.0.1',
+      token,
+      heartbeatSec: 30,
+    },
+    { log: () => {} }
+  );
+
+  await agent.start({ enableHeartbeat: false, installSignals: false });
+  const port = agent.server.address().port;
+  try {
+    await new Promise((resolve) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      });
+      req.on('error', () => {});
+      req.end(JSON.stringify({ model: 'qwen2.5-1.5b', messages: [] }));
+      // Disconnect while checkAi() (100ms) is still in flight
+      setTimeout(() => {
+        req.destroy();
+        resolve();
+      }, 25);
+    });
+
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(chatCalls, 0, 'upstream inference must not be dispatched after early client disconnect');
+    assert.equal(agent.getBusy(), 0);
+  } finally {
+    await agent.stop();
+    await mockBe.close();
+  }
+});
+
 

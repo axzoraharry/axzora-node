@@ -2,13 +2,15 @@
 # axzora-node installer: turns an old Android phone/tablet (Termux) into a
 # Mr Happy cluster node.
 #
-#   curl -fsSL https://raw.githubusercontent.com/axzoraharry/axzora-node/<commit-or-tag>/install.sh \
-#     | bash -s -- --role ai --token-file ~/axzora-server/config/node_token
+#   REF=<commit-or-tag>
+#   curl -fsSL "https://raw.githubusercontent.com/axzoraharry/axzora-node/${REF}/install.sh" \
+#     | bash -s -- --ref "$REF" --role ai --token-file ~/axzora-server/config/node_token
 #
 # Options:
 #   --role ai|server|screen    ai: local LLM (llama.cpp + Qwen2.5 GGUF) for Mr Happy
 #                              server: runs axzora-server on :8800 (OTA + backend)
 #                              screen: just the agent (dashboard / spare device)
+#   --ref REF                  git tag, branch, or commit SHA to fetch agent.js from (default: main)
 #   --token-file F             read the cluster token from a file (preferred)
 #   --token T                  cluster token (must match the server's NODE_TOKEN)
 #   --name N                   display name (default: device model)
@@ -41,6 +43,7 @@ axzora-node installer: turns an old Android phone/tablet (Termux) into a Mr Happ
 
 Options:
   --role ai|server|screen    ai, server, or screen (default: screen)
+  --ref REF                  git tag, branch, or commit SHA to fetch agent.js from (default: main)
   --token-file F             read cluster token from file (preferred over --token)
   --token T                  cluster token (must match the server's NODE_TOKEN)
   --name N                   display name (default: device model)
@@ -120,7 +123,21 @@ validate_raw_url() {
   exit 2
 }
 
-RAW="${AXZORA_NODE_RAW:-https://raw.githubusercontent.com/axzoraharry/axzora-node/main}"
+validate_ref() {
+  local r="$1"
+  if [[ ! "$r" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$r" == *..* ]] || [[ "$r" == /* ]] || [[ "$r" == */ ]] || [[ "$r" == *//* ]]; then
+    echo "--ref must be a valid git ref (tag, branch, or commit SHA): $r" >&2; exit 2
+  fi
+}
+
+REF="" REF_SET=0
+RAW_EXPLICIT=0
+if [ -n "${AXZORA_NODE_RAW:-}" ]; then
+  RAW_EXPLICIT=1
+  RAW="$AXZORA_NODE_RAW"
+else
+  RAW="https://raw.githubusercontent.com/axzoraharry/axzora-node/main"
+fi
 ALLOW_INSECURE_RAW="${AXZORA_NODE_ALLOW_INSECURE_RAW:-0}"
 ALLOW_INSECURE_REGISTRY=0
 ROLE=screen TOKEN="" TOKEN_FILE="" NAME="" MODEL=auto HOST="127.0.0.1" PORT=8700 LLAMA_PORT=8780
@@ -130,6 +147,7 @@ REGISTRIES=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --role) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; ROLE="$2"; shift 2;;
+    --ref) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; REF="$2"; REF_SET=1; shift 2;;
     --token) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; TOKEN="$2"; shift 2;;
     --token-file) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; TOKEN_FILE="$2"; shift 2;;
     --name) [ $# -ge 2 ] || { echo "$1 requires a value" >&2; exit 2; }; NAME="$2"; shift 2;;
@@ -156,6 +174,12 @@ LLAMA_PORT=$((10#$LLAMA_PORT))
 case "$HOST" in
   ''|*[!A-Za-z0-9._:-]*) echo "--host contains invalid characters: $HOST" >&2; exit 2;;
 esac
+if [ "$REF_SET" = 1 ]; then
+  validate_ref "$REF"
+  if [ "$RAW_EXPLICIT" = 0 ]; then
+    RAW="https://raw.githubusercontent.com/axzoraharry/axzora-node/${REF}"
+  fi
+fi
 RAW="$(strip_trailing_slashes "$RAW")"
 validate_raw_url "$RAW"
 
@@ -228,9 +252,11 @@ sha256_file() {
 }
 
 curl_health() {
-  local url="$1"
+  local url="$1" esc
   if [ -n "${TOKEN:-}" ]; then
-    printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -fsS -K - "$url"
+    esc="${TOKEN//\\/\\\\}"
+    esc="${esc//\"/\\\"}"
+    printf 'header = "Authorization: Bearer %s"\n' "$esc" | curl -fsS -K - "$url"
   else
     curl -fsS "$url"
   fi
@@ -311,7 +337,7 @@ fi
 # One llama-server per model (Qwen on LLAMA_PORT, MedGemma on LLAMA_PORT+1).
 # Parallel arrays, one entry per backend.
 BE_FILE=() BE_PORT=() BE_ALIAS=() BE_TAGS=() BE_CTX=() BE_FLAGS=()
-LLAMA_BIN="" MODEL_NAME="" MODEL_FILE=""
+LLAMA_BIN="" MODEL_NAME="" MODEL_FILE="" MED_VERIFIED=0
 MEDGEMMA_REPO=ggml-org/medgemma-2-E4B-it-GGUF
 MEDGEMMA_FILE=medgemma-2-E4B-it-Q4_K_M.gguf
 MEDGEMMA_BYTES=5648984352
@@ -431,7 +457,9 @@ TXT
   fi
   if [ "$WANT_MED" = 1 ]; then
     MED_PATH="$DIR/models/$MEDGEMMA_FILE"
-    if download "$MEDGEMMA_REPO" "$MEDGEMMA_FILE" "$MEDGEMMA_BYTES"; then
+    MED_VERIFIED=0
+    download "$MEDGEMMA_REPO" "$MEDGEMMA_FILE" "$MEDGEMMA_BYTES" || true
+    if [ -s "$MED_PATH" ]; then
       GOT=$(wc -c < "$MED_PATH" | tr -d ' ')
       if [ "$GOT" != "$MEDGEMMA_BYTES" ]; then
         warn "$MEDGEMMA_FILE is $GOT bytes, expected $MEDGEMMA_BYTES; deleting it, rerun to download again"
@@ -448,10 +476,12 @@ TXT
         fi
         if [ "$GOT_SHA" != "$MEDGEMMA_SHA256" ]; then
           warn "checksum mismatch; deleting $MEDGEMMA_FILE, rerun to download again"; rm -f "$MED_PATH"
+        else
+          MED_VERIFIED=1
         fi
       fi
     fi
-    if [ -s "$MED_PATH" ]; then
+    if [ "$MED_VERIFIED" = 1 ]; then
       # --reasoning off: without it MedGemma "thinks" for hundreds of tokens
       # first, which is far too slow on a phone and can leave the answer empty.
       BE_FILE+=("$MED_PATH"); BE_PORT+=("$NEXT_PORT"); BE_ALIAS+=("medgemma-2-e4b-it-q4_k_m"); BE_TAGS+=("health")
@@ -549,11 +579,19 @@ chmod 600 "$DIR/config.json"
 Q_DIR="$(shquote "$DIR")"
 Q_HOME="$(shquote "$HOME")"
 Q_ROLE="$(shquote "$ROLE")"
-HEALTH_HOST="127.0.0.1"
-if [ "$HOST" != "0.0.0.0" ] && [ "$HOST" != "::" ] && [ "$HOST" != "127.0.0.1" ]; then
-  HEALTH_HOST="$HOST"
-fi
+case "$HOST" in
+  0.0.0.0) HEALTH_HOST="127.0.0.1";;
+  ::) HEALTH_HOST="::1";;
+  *) HEALTH_HOST="$HOST";;
+esac
+HEALTH_URL_HOST="$HEALTH_HOST"
+case "$HEALTH_URL_HOST" in
+  \[*\]) ;;
+  *:*) HEALTH_URL_HOST="[$HEALTH_URL_HOST]";;
+esac
+HEALTH_URL="http://${HEALTH_URL_HOST}:${PORT}/health"
 Q_HEALTH_HOST="$(shquote "$HEALTH_HOST")"
+Q_HEALTH_URL_HOST="$(shquote "$HEALTH_URL_HOST")"
 
 SUP_LLAMA=""
 LLAMA_PORTS_LIST="$LLAMA_PORT"
@@ -679,20 +717,34 @@ cat > "$BIN/axzora-node" <<SH
 #!/usr/bin/env bash
 DIR=$Q_DIR
 HEALTH_HOST=$Q_HEALTH_HOST
+HEALTH_URL_HOST=$Q_HEALTH_URL_HOST
 PORT=$PORT
-case "\${1:-status}" in
-  start) bash "\$DIR/start.sh";;
-  stop) bash "\$DIR/stop.sh";;
-  restart) bash "\$DIR/stop.sh"; sleep 1; bash "\$DIR/start.sh";;
-  logs) tail -n 40 "\$DIR"/logs/*.log;;
+SH
+cat >> "$BIN/axzora-node" <<'SH'
+case "$HEALTH_HOST" in
+  \[*\]) HEALTH_URL_HOST="$HEALTH_HOST";;
+  *:*) HEALTH_URL_HOST="[$HEALTH_HOST]";;
+  *) HEALTH_URL_HOST="$HEALTH_HOST";;
+esac
+HEALTH_URL="http://${HEALTH_URL_HOST}:${PORT}/health"
+case "${1:-status}" in
+  start) bash "$DIR/start.sh";;
+  stop) bash "$DIR/stop.sh";;
+  restart) bash "$DIR/stop.sh"; sleep 1; bash "$DIR/start.sh";;
+  logs) tail -n 40 "$DIR"/logs/*.log;;
   status|*)
-    if [ -s "\$DIR/token" ]; then
-      tok="\$(head -n1 "\$DIR/token" | tr -d '[:space:]')"
-      printf 'header = "Authorization: Bearer %s"\n' "\$tok" | curl -sS -K - "http://\$HEALTH_HOST:\$PORT/health"
+    rc=0
+    tok=""
+    [ -s "$DIR/token" ] && tok="$(head -n1 "$DIR/token" | tr -d '[:space:]')"
+    if [ -n "$tok" ]; then
+      esc="${tok//\\/\\\\}"
+      esc="${esc//\"/\\\"}"
+      printf 'header = "Authorization: Bearer %s"\n' "$esc" | curl -sS -K - "$HEALTH_URL" || rc=$?
     else
-      curl -sS "http://\$HEALTH_HOST:\$PORT/health"
+      curl -sS "$HEALTH_URL" || rc=$?
     fi
     echo
+    exit "$rc"
     ;;
 esac
 SH
@@ -706,17 +758,17 @@ if [ "$NO_START" = 0 ]; then
   fi
   bash "$DIR/start.sh"
   for i in $(seq 1 15); do
-    curl_health "http://$HEALTH_HOST:$PORT/health" >/dev/null 2>&1 && break
+    curl_health "$HEALTH_URL" >/dev/null 2>&1 && break
     sleep 1
   done
-  curl_health "http://$HEALTH_HOST:$PORT/health" || warn "agent did not answer yet; check: axzora-node logs"
+  curl_health "$HEALTH_URL" || warn "agent did not answer yet; check: axzora-node logs"
   echo
-  if [ "$ROLE" = ai ] && [ "$WANT_MED" = 1 ] && [ -s "${MED_PATH:-/nonexistent}" ]; then
+  if [ "$ROLE" = ai ] && [ "$WANT_MED" = 1 ] && [ "$MED_VERIFIED" = 1 ] && [ -s "${MED_PATH:-/nonexistent}" ]; then
     stage loading -1 "$MEDGEMMA_FILE"
     say "Loading MedGemma (can take a minute or two the first time)"
     OKMED=0
     for i in $(seq 1 90); do
-      if curl_health "http://$HEALTH_HOST:$PORT/health" 2>/dev/null | node -e '
+      if curl_health "$HEALTH_URL" 2>/dev/null | node -e '
         const fs = require("fs");
         try {
           const h = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -753,7 +805,7 @@ Keep it always on (do these once on this device):
  1. Tailscale: install the Tailscale app from Play Store and sign in to the SAME
     account/tailnet as your main phone. To accept remote cluster traffic, pass
     --host <your-tailscale-ip> (or --host 0.0.0.0) when installing, or set
-    AXZORA_NODE_HOST in ~/.axzora-node/config.json.
+    "host" in ~/.axzora-node/config.json.
  2. Battery: Settings > Apps > Termux > Battery > Unrestricted / "Don't optimise".
     Do the same for Tailscale. Keep the Termux notification (wake lock) on.
  3. Auto-start after reboot: install "Termux:Boot" (F-Droid, same source as your

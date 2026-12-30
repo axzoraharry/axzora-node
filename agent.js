@@ -468,6 +468,7 @@ function createAgent(cfg, deps = {}) {
     const wanted = parsed.model || '';
 
     await checkAi(); // a model that just finished loading should count
+    if (res.destroyed || res.writableEnded) return;
     const target = pickBackend(wanted, aiState.be);
     if (!target) {
       return send(res, 503, { ok: false, error: wanted ? `model_not_ready: ${wanted}` : 'ai_not_ready' });

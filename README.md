@@ -13,28 +13,30 @@ or download and inspect `install.sh` before running it:
 REF=<commit-sha-or-tag>
 curl -fsSL "https://raw.githubusercontent.com/axzoraharry/axzora-node/${REF}/install.sh" -o install.sh
 less install.sh   # inspect before running
-bash install.sh --role ai --token-file ~/axzora-server/config/node_token
+bash install.sh --ref "$REF" --role ai --token-file ~/axzora-server/config/node_token
 ```
 
-Or install directly by role (replace `<ref>` with a pinned tag or commit SHA,
-or `main` if you intentionally want the latest branch tip):
+Or install directly by role (replace `<commit-sha-or-tag>` with a pinned tag or
+commit SHA, or `main` if you intentionally want the latest branch tip):
 
 ```sh
+REF=<commit-sha-or-tag>
+
 # AI node: llama.cpp + Qwen2.5 (0.5B under 3.5 GB RAM, else 1.5B), OpenAI-compatible
-curl -fsSL https://raw.githubusercontent.com/axzoraharry/axzora-node/<ref>/install.sh \
-  | bash -s -- --role ai --token-file ~/axzora-server/config/node_token
+curl -fsSL "https://raw.githubusercontent.com/axzoraharry/axzora-node/${REF}/install.sh" \
+  | bash -s -- --ref "$REF" --role ai --token-file ~/axzora-server/config/node_token
 
 # Health node: Google MedGemma 2 E4B for health Q&A (5.65 GB download, needs 10 GB+ RAM)
-curl -fsSL https://raw.githubusercontent.com/axzoraharry/axzora-node/<ref>/install.sh \
-  | bash -s -- --role ai --model medgemma --token-file ~/axzora-server/config/node_token
+curl -fsSL "https://raw.githubusercontent.com/axzoraharry/axzora-node/${REF}/install.sh" \
+  | bash -s -- --ref "$REF" --role ai --model medgemma --token-file ~/axzora-server/config/node_token
 
 # Server node: runs axzora-server on :8800 (needs `gh auth login` first, the repo is private)
-curl -fsSL https://raw.githubusercontent.com/axzoraharry/axzora-node/<ref>/install.sh \
-  | bash -s -- --role server --token-file ~/axzora-server/config/node_token
+curl -fsSL "https://raw.githubusercontent.com/axzoraharry/axzora-node/${REF}/install.sh" \
+  | bash -s -- --ref "$REF" --role server --token-file ~/axzora-server/config/node_token
 
 # Screen / spare node: just the agent
-curl -fsSL https://raw.githubusercontent.com/axzoraharry/axzora-node/<ref>/install.sh \
-  | bash -s -- --role screen --token-file ~/axzora-server/config/node_token
+curl -fsSL "https://raw.githubusercontent.com/axzoraharry/axzora-node/${REF}/install.sh" \
+  | bash -s -- --ref "$REF" --role screen --token-file ~/axzora-server/config/node_token
 ```
 
 ### Cluster token
@@ -48,6 +50,7 @@ config files are stored with `0600` permissions.
 ### Installer options
 
 - `--role ai|server|screen` — node role (default `screen`).
+- `--ref REF` — git tag, branch, or commit SHA to fetch `agent.js` from (default `main`; sets the download base to `https://raw.githubusercontent.com/axzoraharry/axzora-node/${REF}` unless `AXZORA_NODE_RAW` is explicitly set).
 - `--token-file F` — read the cluster token from a file (preferred).
 - `--token T` — pass the cluster token directly (avoid on shared shells).
 - `--name N` — display name (default: Android device model / hostname).
@@ -56,7 +59,7 @@ config files are stored with `0600` permissions.
 - `--registry URL` — registry URL (repeatable; default `https://axzora-server-k39z.onrender.com`). Only `https://` and loopback `http://` URLs are allowed unless `--allow-insecure-registry` is passed.
 - `--allow-insecure-registry` — opt in to non-loopback `http://` `--registry` URLs.
 - `--allow-insecure-raw` — opt in to an `http://` `AXZORA_NODE_RAW` base URL (or set `AXZORA_NODE_ALLOW_INSECURE_RAW=1`).
-- `--host H` — HTTP bind address for `agent.js` (default `127.0.0.1`; pass your Tailscale IP, LAN IP, or `0.0.0.0` to accept cluster traffic from other devices; also configurable via `AXZORA_NODE_HOST`).
+- `--host H` — HTTP bind address for `agent.js` (default `127.0.0.1`; pass your Tailscale IP, LAN IP, or `0.0.0.0` to accept cluster traffic from other devices; also configurable via `"host"` in `~/.axzora-node/config.json` or `AXZORA_NODE_HOST`).
 - `--port P` — agent HTTP port, `1..65535` (default `8700`).
 - `--llama-port P` — base `llama-server` loopback port, `1..65535` (default `8780`).
 - `--no-pkg` — skip Termux `pkg` installs (for testing off Termux).
